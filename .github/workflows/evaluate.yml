@@ -1,0 +1,80 @@
+name: evaluate
+
+on:
+  workflow_dispatch:
+    inputs:
+      tool_slug:
+        description: Slug/nome da ferramenta
+        required: true
+        type: string
+      repo_url:
+        description: URL do repo/pacote (MCP server, CLI source, etc.)
+        required: false
+        default: ""
+        type: string
+      categoria:
+        description: mcp|cli|api-compat|extensao|modelo|outro
+        required: true
+        type: string
+      tasks:
+        description: JSON list [{prompt,criterio}, ...]
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      CURSOR_MODEL: auto
+      TASKS_JSON: ${{ inputs.tasks }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        run: |
+          python -m pip install -U pip
+          pip install -r sandbox/requirements-dev.txt
+          pip install -r requirements-dev.txt
+
+      - name: Install cursor-agent
+        run: |
+          curl -fsSL https://cursor.com/install | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Evaluate COM vs SEM
+        run: |
+          printf '%s' "$TASKS_JSON" > /tmp/tasks.json
+          EXTRA=()
+          if [ -z "${CURSOR_API_KEY}" ]; then
+            echo "CURSOR_API_KEY ausente — --stub-agent (pipeline dry)"
+            EXTRA+=(--stub-agent)
+          fi
+          python scripts/evaluate.py \
+            --tool-slug "${{ inputs.tool_slug }}" \
+            --categoria "${{ inputs.categoria }}" \
+            --repo-url "${{ inputs.repo_url }}" \
+            --tasks-file /tmp/tasks.json \
+            --sandbox sandbox \
+            --cache-dir .baseline-cache \
+            --out result.json \
+            "${EXTRA[@]}"
+
+      - name: Upload result.json
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ inputs.tool_slug }}
+          path: result.json
+          if-no-files-found: warn

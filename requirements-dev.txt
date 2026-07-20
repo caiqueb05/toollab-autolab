@@ -1,0 +1,2 @@
+# deps dos testes do harness/evaluate (raiz)
+pytest>=8.0
