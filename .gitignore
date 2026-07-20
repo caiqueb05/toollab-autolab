@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 .env
 result.json
+.baseline-cache/
+.venv/
+sandbox/.git/

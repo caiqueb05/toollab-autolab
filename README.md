@@ -1,21 +1,48 @@
-# sesc-toollab-autolab
+# toollab-autolab
 
-Executor efêmero do **AutoLab** — a avaliação automática de ferramentas de IA
-descoberta pelo bot [sesc-ia-instagram-bot](https://github.com/caiqueb05/sesc-ia-instagram-bot).
+Executor efêmero do **AutoLab** — avaliação automática de ferramentas de IA
+descobertas pelo bot [`toollab-bot`](https://github.com/caiqueb05/toollab-bot).
 
-Disparado pelo bot via `workflow_dispatch`. Cada job roda num runner
-descartável do GitHub Actions (isolamento por design; nada sensível do time
-entra aqui) e:
+Disparado via `workflow_dispatch` (`evaluate.yml`). Cada job:
 
-1. clona um repo-sandbox realista;
-2. instala a ferramenta sob avaliação;
-3. registra a ferramenta num **agente real** (`cursor-agent`) — MCP / API / CLI;
-4. roda tarefas de dev geradas pelo modelo **M7**, COM e SEM a ferramenta;
-5. mede o delta (tarefa cumprida?, turns, latência) → veredito automático;
-6. reporta no Telegram e devolve `result.json` (alimenta o M7).
+1. usa o `sandbox/` (Python + pytest);
+2. **Tier 0** (sem LLM): `--help` / `mcp list-tools` / ping — filtra lixo de graça;
+3. **Tier 1**: `cursor-agent` roda cada tarefa **SEM** (baseline cacheado) e **COM** a ferramenta;
+4. grava `result.json` (artifact) e notifica no Telegram se secrets existirem.
 
-Custo marginal ~zero: compute grátis (repo público), driver na assinatura
-Cursor, Claude API desligado por padrão. Ver `specs/002-autolab-modelo/` no
-repo principal.
+## Secrets (Settings → Secrets and variables → Actions)
 
-> **Em construção.** Estrutura do harness chega pela feature 002 (fase 4).
+| Secret | Uso |
+|--------|-----|
+| `CURSOR_API_KEY` | driver Tier 1 (obrigatório p/ avaliação real) |
+| `CLAUDE_CODE_OAUTH_TOKEN` | fallback Claude (assinatura; opcional) |
+| `TELEGRAM_BOT_TOKEN` | relatório final |
+| `TELEGRAM_CHAT_ID` | chat do relatório |
+
+```bash
+gh secret set CURSOR_API_KEY -R caiqueb05/toollab-autolab
+gh secret set CLAUDE_CODE_OAUTH_TOKEN -R caiqueb05/toollab-autolab
+gh secret set TELEGRAM_BOT_TOKEN -R caiqueb05/toollab-autolab
+gh secret set TELEGRAM_CHAT_ID -R caiqueb05/toollab-autolab
+```
+
+Sem `CURSOR_API_KEY`, o workflow roda com `--stub-agent` (valida o pipeline, sem custo).
+
+## Local
+
+```bash
+pip install -r requirements-dev.txt
+pytest -q
+python scripts/evaluate.py --tool-slug demo --categoria cli \
+  --tasks '[{"prompt":"adicione docstring em greet","criterio":"docstring presente"}]' \
+  --stub-agent --no-notify
+```
+
+## Layout
+
+```
+sandbox/                 # projeto-alvo do agente
+scripts/harness.py       # Tier 0 + cursor-agent + git clean
+scripts/evaluate.py      # orquestração → result.json
+.github/workflows/evaluate.yml
+```

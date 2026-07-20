@@ -1,0 +1,194 @@
+"""Driver do agente real (cursor-agent) + Tier 0 sem LLM.
+
+COD_AUTOLAB_RUN: falha ao dirigir o agente / validar a ferramenta.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import subprocess
+import time
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+CURSOR = os.environ.get("CURSOR", "cursor-agent")
+CURSOR_MODEL = os.environ.get("CURSOR_MODEL", "auto")
+TURN_CAP = int(os.environ.get("AUTOLAB_TURN_CAP", "15"))  # advisory; enforced via timeout
+
+
+def tier0(
+    categoria: str,
+    tool_slug: str,
+    repo_url: str = "",
+    *,
+    run=subprocess.run,
+) -> dict:
+    """Filtro gratuito sem LLM. Retorna {ok, method, detail}."""
+    cat = (categoria or "outro").lower()
+    if cat == "extensao":
+        return {
+            "ok": True,
+            "method": "extensao-note",
+            "detail": "GUI extension: install-check only; uso real requer editor.",
+        }
+    if cat == "mcp":
+        cmd = [CURSOR, "mcp", "list-tools"]
+        try:
+            proc = run(cmd, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"ok": False, "method": "mcp-list-tools", "detail": f"COD_AUTOLAB_RUN: {exc}"}
+        if proc.returncode != 0:
+            # ponytail: se mcp subcommand nao existir, tenta --help do cursor-agent
+            return {
+                "ok": False,
+                "method": "mcp-list-tools",
+                "detail": f"COD_AUTOLAB_RUN: mcp list-tools exit {proc.returncode}: {proc.stderr or proc.stdout}",
+            }
+        return {"ok": True, "method": "mcp-list-tools", "detail": (proc.stdout or "")[:500]}
+    if cat in ("cli", "outro"):
+        cmd = [tool_slug, "--help"]
+        try:
+            proc = run(cmd, capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"ok": False, "method": "cli-help", "detail": f"COD_AUTOLAB_RUN: {exc}"}
+        if proc.returncode != 0 and "usage" not in (proc.stdout or "").lower() and "usage" not in (proc.stderr or "").lower():
+            return {
+                "ok": False,
+                "method": "cli-help",
+                "detail": f"COD_AUTOLAB_RUN: {tool_slug} --help exit {proc.returncode}",
+            }
+        return {"ok": True, "method": "cli-help", "detail": (proc.stdout or proc.stderr or "")[:500]}
+    if cat == "api-compat":
+        # ponytail: ping raso — so verifica que repo_url existe como string nao vazia
+        if not repo_url:
+            return {"ok": False, "method": "api-ping", "detail": "COD_AUTOLAB_RUN: repo_url vazio p/ api-compat"}
+        return {"ok": True, "method": "api-ping", "detail": f"repo_url ok: {repo_url[:120]}"}
+    if cat == "modelo":
+        return {"ok": True, "method": "modelo-note", "detail": "modelo: Tier 0 passa; Tier 1 exercita no sandbox."}
+    return {"ok": True, "method": "passthrough", "detail": f"categoria {cat}: sem filtro Tier 0"}
+
+
+def register_tool(categoria: str, tool_slug: str, repo_url: str, sandbox: Path) -> dict:
+    """Registra a ferramenta no sandbox (MCP → .cursor/mcp.json; demais: no-op / env)."""
+    cat = (categoria or "").lower()
+    if cat == "mcp":
+        cursor_dir = sandbox / ".cursor"
+        cursor_dir.mkdir(parents=True, exist_ok=True)
+        # URL do server: repo_url se parecer comando/url; senao npx packager pelo slug
+        server = {
+            "command": "npx",
+            "args": ["-y", tool_slug],
+        }
+        if repo_url.startswith("http") or "/" in repo_url:
+            server = {"url": repo_url} if repo_url.startswith("http") else {"command": repo_url, "args": []}
+        cfg = {"mcpServers": {tool_slug: server}}
+        (cursor_dir / "mcp.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        return {"registered": True, "kind": "mcp", "path": str(cursor_dir / "mcp.json")}
+    if cat == "cli":
+        return {"registered": True, "kind": "cli", "path_hint": tool_slug}
+    if cat == "api-compat":
+        return {"registered": True, "kind": "api-compat", "env_hint": "OPENAI_BASE_URL/API_KEY via runner env"}
+    return {"registered": True, "kind": cat or "outro"}
+
+
+def ensure_sandbox_git(sandbox: Path, *, run=subprocess.run) -> None:
+    """Garante repo git no sandbox (checkout do Actions nao traz .git interno)."""
+    sandbox.mkdir(parents=True, exist_ok=True)
+    if (sandbox / ".git").is_dir():
+        return
+    run(["git", "init"], cwd=sandbox, check=True, capture_output=True)
+    run(["git", "config", "user.email", "autolab@local"], cwd=sandbox, check=True, capture_output=True)
+    run(["git", "config", "user.name", "autolab"], cwd=sandbox, check=True, capture_output=True)
+    run(["git", "add", "-A"], cwd=sandbox, check=True, capture_output=True)
+    run(["git", "commit", "-m", "sandbox baseline", "--allow-empty"], cwd=sandbox, check=True, capture_output=True)
+
+
+def git_clean(sandbox: Path, *, run=subprocess.run) -> None:
+    """Volta o sandbox ao HEAD limpo entre COM e SEM."""
+    ensure_sandbox_git(sandbox, run=run)
+    run(["git", "reset", "--hard", "HEAD"], cwd=sandbox, check=False, capture_output=True)
+    run(["git", "clean", "-fd"], cwd=sandbox, check=False, capture_output=True)
+
+
+def task_fulfilled(run_result: dict, task: dict) -> bool:
+    # ponytail: criterio e advisory; exit 0 = cumprida ate termos checks estruturados
+    if run_result.get("exit_code", 1) != 0:
+        return False
+    return True
+
+
+def run_task(
+    prompt: str,
+    sandbox: Path,
+    *,
+    with_tool: bool,
+    stub: bool = False,
+    stub_ok: bool | None = None,
+    timeout: int = 600,
+    run=subprocess.run,
+) -> dict:
+    """Roda uma tarefa no sandbox via cursor-agent (ou stub)."""
+    t0 = time.monotonic()
+    if stub:
+        ok = True if stub_ok is None else stub_ok
+        # SEM stub default: falha; COM stub default: ok — so se stub_ok omitido e with_tool
+        if stub_ok is None:
+            ok = with_tool
+        return {
+            "ok": ok,
+            "exit_code": 0 if ok else 1,
+            "transcript": f"[stub {'COM' if with_tool else 'SEM'}] {prompt}\n{'done' if ok else 'fail'}",
+            "duration_s": round(time.monotonic() - t0, 3),
+            "stub": True,
+        }
+
+    mode = "COM a ferramenta registrada" if with_tool else "SEM a ferramenta (baseline)"
+    full_prompt = (
+        f"Voce esta no sandbox em {sandbox}. Modo: {mode}. "
+        f"Turn cap ~{TURN_CAP}. Execute APENAS isto e pare:\n{prompt}\n"
+        "Ao concluir, responda com DONE. Se falhar, responda com FAIL e o motivo."
+    )
+    cmd = [CURSOR, "-p", "--force", "--model", CURSOR_MODEL, full_prompt]
+    try:
+        proc = run(cmd, cwd=sandbox, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("COD_AUTOLAB_RUN: agent failed: %s", exc)
+        return {
+            "ok": False,
+            "exit_code": 1,
+            "transcript": f"COD_AUTOLAB_RUN: {exc}",
+            "duration_s": round(time.monotonic() - t0, 3),
+        }
+    transcript = (proc.stdout or "") + (proc.stderr or "")
+    ok = proc.returncode == 0 and "FAIL" not in transcript.splitlines()[-3:]
+    return {
+        "ok": ok,
+        "exit_code": proc.returncode,
+        "transcript": transcript[-8000:],
+        "duration_s": round(time.monotonic() - t0, 3),
+    }
+
+
+def baseline_key(task: dict) -> str:
+    import hashlib
+
+    raw = json.dumps({"prompt": task.get("prompt"), "criterio": task.get("criterio")}, sort_keys=True)
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def load_baseline(cache_dir: Path, key: str) -> dict | None:
+    path = cache_dir / f"{key}.json"
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def save_baseline(cache_dir: Path, key: str, result: dict) -> None:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / f"{key}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")

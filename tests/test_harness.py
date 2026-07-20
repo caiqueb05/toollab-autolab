@@ -1,0 +1,87 @@
+"""Unit tests for harness (Tier 0 / agent runner) — stubs only, no real CLI."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+import scripts.harness as harness
+
+
+def test_tier0_cli_help_ok(tmp_path, monkeypatch):
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout="usage: tool", stderr="")
+
+    out = harness.tier0("cli", "mytool", run=fake_run)
+    assert out["ok"] is True
+    assert out["method"] == "cli-help"
+
+
+def test_tier0_cli_help_fail():
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 127, stdout="", stderr="not found")
+
+    out = harness.tier0("cli", "missing-tool", run=fake_run)
+    assert out["ok"] is False
+    assert "COD_AUTOLAB_RUN" in out["detail"]
+
+
+def test_tier0_mcp_list_tools_ok():
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout='[{"name":"x"}]', stderr="")
+
+    out = harness.tier0("mcp", "some-mcp", repo_url="https://example.com/mcp", run=fake_run)
+    assert out["ok"] is True
+    assert out["method"] == "mcp-list-tools"
+
+
+def test_tier0_extensao_is_install_check_only():
+    out = harness.tier0("extensao", "prettier", run=lambda *a, **k: None)
+    assert out["ok"] is True
+    assert out["method"] == "extensao-note"
+    assert "editor" in out["detail"].lower() or "gui" in out["detail"].lower()
+
+
+def test_register_mcp_writes_cursor_config(tmp_path):
+    info = harness.register_tool("mcp", "demo", "https://example.com/mcp-server", tmp_path)
+    cfg = tmp_path / ".cursor" / "mcp.json"
+    assert cfg.is_file()
+    data = json.loads(cfg.read_text(encoding="utf-8"))
+    assert "mcpServers" in data
+    assert info["registered"] is True
+
+
+def test_git_clean_resets_sandbox(tmp_path):
+    (tmp_path / "tracked.txt").write_text("v1", encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@t.local"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "i"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "tracked.txt").write_text("dirty", encoding="utf-8")
+    (tmp_path / "junk.txt").write_text("x", encoding="utf-8")
+    harness.git_clean(tmp_path)
+    assert (tmp_path / "tracked.txt").read_text(encoding="utf-8") == "v1"
+    assert not (tmp_path / "junk.txt").exists()
+
+
+def test_run_task_stub_agent(tmp_path):
+    result = harness.run_task(
+        "add hello",
+        tmp_path,
+        with_tool=True,
+        stub=True,
+        stub_ok=True,
+    )
+    assert result["exit_code"] == 0
+    assert result["ok"] is True
+    assert "transcript" in result
+    assert result["duration_s"] >= 0
+
+
+def test_task_fulfilled_exit_zero():
+    assert harness.task_fulfilled({"exit_code": 0, "transcript": "done"}, {"criterio": "x"}) is True
+    assert harness.task_fulfilled({"exit_code": 1, "transcript": "fail"}, {"criterio": "x"}) is False
