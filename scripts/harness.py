@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -20,6 +21,64 @@ logger = logging.getLogger(__name__)
 CURSOR = os.environ.get("CURSOR", "cursor-agent")
 CURSOR_MODEL = os.environ.get("CURSOR_MODEL", "auto")
 TURN_CAP = int(os.environ.get("AUTOLAB_TURN_CAP", "15"))  # advisory; enforced via timeout
+VENDOR_ROOT = Path(os.environ.get("AUTOLAB_VENDOR", ".autolab_vendor"))
+
+
+def vendor_path(tool_slug: str, root: Path | None = None) -> Path:
+    return (root or VENDOR_ROOT) / tool_slug
+
+
+def _http_repo(repo_url: str) -> str:
+    """Normaliza URL de clone (aceita git+https://...)."""
+    u = (repo_url or "").strip()
+    if u.startswith("git+"):
+        u = u[4:]
+    return u
+
+
+def _clone_vendor(tool_slug: str, repo_url: str, *, run=subprocess.run, root: Path | None = None) -> dict:
+    """Fallback quando nao e pacote pip: git clone (+ npm install se package.json)."""
+    url = _http_repo(repo_url)
+    if not url.startswith(("http://", "https://")):
+        return {"ok": False, "installed": False, "detail": "COD_AUTOLAB_RUN: repo_url invalido p/ clone"}
+    dest = vendor_path(tool_slug, root)
+    if dest.is_dir() and any(dest.iterdir()):
+        return {"ok": True, "installed": True, "method": "clone", "path": str(dest), "detail": f"vendor cache: {dest}"}
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        proc = run(
+            ["git", "clone", "--depth", "1", url, str(dest)],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"ok": False, "installed": False, "detail": f"COD_AUTOLAB_RUN: git clone: {exc}"}
+    if proc.returncode != 0:
+        return {
+            "ok": False,
+            "installed": False,
+            "detail": f"COD_AUTOLAB_RUN: git clone exit {proc.returncode}: {(proc.stderr or proc.stdout)[:400]}",
+        }
+    detail = f"git clone {url}"
+    if (dest / "package.json").is_file():
+        try:
+            npm = run(
+                ["npm", "install", "--omit=dev"],
+                cwd=dest,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            if npm.returncode == 0:
+                detail += " + npm install"
+            else:
+                detail += f" (npm install exit {npm.returncode})"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            detail += f" (npm skip: {exc})"
+    return {"ok": True, "installed": True, "method": "clone", "path": str(dest), "detail": detail}
 
 
 def install_tool(
@@ -28,8 +87,12 @@ def install_tool(
     repo_url: str = "",
     *,
     run=subprocess.run,
+    vendor_root: Path | None = None,
 ) -> dict:
-    """Instala a ferramenta ANTES do Tier 0 (CLI via pip). MCP so registra depois."""
+    """Instala a ferramenta ANTES do Tier 0.
+
+    cli/outro: PATH → pip (git+url) → clone vendor (repos sem pyproject).
+    """
     cat = (categoria or "outro").lower()
     if cat in ("cli", "outro"):
         # ja no PATH?
@@ -53,13 +116,20 @@ def install_tool(
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"ok": False, "installed": False, "detail": f"COD_AUTOLAB_RUN: pip install: {exc}"}
-        if proc.returncode != 0:
-            return {
-                "ok": False,
-                "installed": False,
-                "detail": f"COD_AUTOLAB_RUN: pip install {pkg} exit {proc.returncode}: {(proc.stderr or proc.stdout)[:400]}",
-            }
-        return {"ok": True, "installed": True, "pkg": pkg, "detail": f"pip install {pkg}"}
+        if proc.returncode == 0:
+            return {"ok": True, "installed": True, "pkg": pkg, "method": "pip", "detail": f"pip install {pkg}"}
+        pip_err = (proc.stderr or proc.stdout or "")[:400]
+        # repos de skill/plugin/awesome nao sao pacotes Python — clone e o caminho honesto
+        if _http_repo(repo_url).startswith(("http://", "https://")):
+            cloned = _clone_vendor(tool_slug, repo_url, run=run, root=vendor_root)
+            if cloned.get("ok"):
+                cloned["pip_detail"] = pip_err
+                return cloned
+        return {
+            "ok": False,
+            "installed": False,
+            "detail": f"COD_AUTOLAB_RUN: pip install {pkg} exit {proc.returncode}: {pip_err}",
+        }
     if cat == "mcp":
         return {"ok": True, "installed": False, "detail": "mcp: registro via .cursor/mcp.json"}
     if cat == "api-compat":
@@ -103,25 +173,35 @@ def tier0(
                 "detail": f"COD_AUTOLAB_RUN: mcp list-tools exit {proc.returncode}: {proc.stderr or proc.stdout}",
             }
         return {"ok": True, "method": "mcp-list-tools", "detail": (proc.stdout or "")[:500]}
-    if cat in ("cli", "outro"):
+    if cat == "outro":
+        # install ja validou (pip ou clone); skills/plugins nao expoe {slug} --help
+        vend = vendor_path(tool_slug)
+        if vend.is_dir():
+            return {"ok": True, "method": "vendor-dir", "detail": f"vendor ok: {vend}"}
+        return {"ok": True, "method": "outro-installed", "detail": "install ok; outro nao exige CLI --help"}
+    if cat == "cli":
         cmd = [tool_slug, "--help"]
         try:
             proc = run(cmd, capture_output=True, text=True, timeout=30)
         except FileNotFoundError:
-            return {
-                "ok": False,
-                "method": "cli-help",
-                "detail": f"COD_AUTOLAB_RUN: {tool_slug} nao encontrado no PATH apos install",
-            }
+            proc = None
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"ok": False, "method": "cli-help", "detail": f"COD_AUTOLAB_RUN: {exc}"}
-        if proc.returncode != 0 and "usage" not in (proc.stdout or "").lower() and "usage" not in (proc.stderr or "").lower():
-            return {
-                "ok": False,
-                "method": "cli-help",
-                "detail": f"COD_AUTOLAB_RUN: {tool_slug} --help exit {proc.returncode}",
-            }
-        return {"ok": True, "method": "cli-help", "detail": (proc.stdout or proc.stderr or "")[:500]}
+        else:
+            if proc.returncode == 0 or "usage" in (proc.stdout or "").lower() or "usage" in (proc.stderr or "").lower():
+                return {"ok": True, "method": "cli-help", "detail": (proc.stdout or proc.stderr or "")[:500]}
+        # binario npm local apos clone
+        vend = vendor_path(tool_slug)
+        bin_dir = vend / "node_modules" / ".bin"
+        if bin_dir.is_dir():
+            return {"ok": True, "method": "npm-bin", "detail": f"vendor npm bin: {bin_dir}"}
+        if vend.is_dir():
+            return {"ok": True, "method": "vendor-dir", "detail": f"vendor ok (sem --help): {vend}"}
+        return {
+            "ok": False,
+            "method": "cli-help",
+            "detail": f"COD_AUTOLAB_RUN: {tool_slug} nao encontrado no PATH apos install",
+        }
     if cat == "api-compat":
         if not repo_url:
             return {"ok": False, "method": "api-ping", "detail": "COD_AUTOLAB_RUN: repo_url vazio p/ api-compat"}
@@ -161,8 +241,15 @@ def register_tool(categoria: str, tool_slug: str, repo_url: str, sandbox: Path) 
         cfg = {"mcpServers": {tool_slug: server}}
         (cursor_dir / "mcp.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
         return {"registered": True, "kind": "mcp", "path": str(cursor_dir / "mcp.json")}
-    if cat == "cli":
-        return {"registered": True, "kind": "cli", "path_hint": tool_slug}
+    if cat in ("cli", "outro"):
+        vend = vendor_path(tool_slug)
+        if vend.is_dir():
+            dest = sandbox / "tool"
+            if dest.exists():
+                shutil.rmtree(dest)
+            shutil.copytree(vend, dest)
+            return {"registered": True, "kind": "vendor", "path": str(dest)}
+        return {"registered": True, "kind": cat, "path_hint": tool_slug}
     if cat == "api-compat":
         return {"registered": True, "kind": "api-compat", "env_hint": "OPENAI_BASE_URL/API_KEY via runner env"}
     return {"registered": True, "kind": cat or "outro"}

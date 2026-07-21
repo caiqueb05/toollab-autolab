@@ -129,6 +129,63 @@ def test_install_tool_cli_pip_when_missing():
     assert any(c[:4] == [__import__("sys").executable, "-m", "pip", "install"] for c in calls)
 
 
+def test_install_tool_clone_fallback_when_not_python(tmp_path):
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd == ["skill-pack", "--help"]:
+            raise FileNotFoundError("skill-pack")
+        if cmd[:4] == [__import__("sys").executable, "-m", "pip", "install"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout="",
+                stderr="ERROR: does not appear to be a Python project: neither 'setup.py' nor 'pyproject.toml' found.\n",
+            )
+        if cmd[:3] == ["git", "clone", "--depth"]:
+            dest = Path(cmd[5])
+            dest.mkdir(parents=True)
+            (dest / "README.md").write_text("hi", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no")
+
+    out = harness.install_tool(
+        "outro",
+        "skill-pack",
+        "https://github.com/acme/skill-pack",
+        run=run,
+        vendor_root=tmp_path / "vendor",
+    )
+    assert out["ok"] is True
+    assert out["method"] == "clone"
+    assert (tmp_path / "vendor" / "skill-pack" / "README.md").is_file()
+
+
+def test_tier0_outro_passes_without_cli_help():
+    out = harness.tier0("outro", "no-binary", run=lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError()))
+    assert out["ok"] is True
+    assert out["method"] == "outro-installed"
+
+
+def test_register_vendor_copies_into_sandbox(tmp_path):
+    vend = tmp_path / "vendor" / "tool-x"
+    vend.mkdir(parents=True)
+    (vend / "README.md").write_text("x", encoding="utf-8")
+    monkey_root = tmp_path / "vendor"
+    # point VENDOR_ROOT via env-style: use vendor_path with default — set harness.VENDOR_ROOT
+    old = harness.VENDOR_ROOT
+    harness.VENDOR_ROOT = monkey_root
+    try:
+        sandbox = tmp_path / "sandbox"
+        sandbox.mkdir()
+        info = harness.register_tool("outro", "tool-x", "https://github.com/x/y", sandbox)
+        assert info["kind"] == "vendor"
+        assert (sandbox / "tool" / "README.md").is_file()
+    finally:
+        harness.VENDOR_ROOT = old
+
+
 def test_tier0_api_compat_pings(monkeypatch):
     class Resp:
         def __enter__(self):
