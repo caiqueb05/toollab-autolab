@@ -45,8 +45,27 @@ def evaluate(
     }
 
     harness.ensure_sandbox_git(sandbox)
-    t0 = harness.tier0(categoria, tool_slug, repo_url)
+
+    install = harness.install_tool(categoria, tool_slug, repo_url)
+    result["install"] = install
+    if not install.get("ok", True):
+        result["verdict"] = "skip_install"
+        result["tier0"] = {"ok": False, "method": "install", "detail": install.get("detail", "")}
+        _write(out_path, result)
+        if notify:
+            _telegram(_format_report(result))
+        return result
+
+    cat = (categoria or "").lower()
+    # MCP: registrar ANTES do Tier 0 (list-tools precisa do mcp.json); limpar antes do SEM
+    if cat == "mcp":
+        harness.register_tool(categoria, tool_slug, repo_url, sandbox)
+
+    t0 = harness.tier0(categoria, tool_slug, repo_url, sandbox=sandbox)
     result["tier0"] = t0
+    if cat == "mcp":
+        harness.git_clean(sandbox)  # remove mcp.json — SEM nao deve ver a ferramenta
+
     if not t0.get("ok"):
         result["verdict"] = "skip_tier0"
         _write(out_path, result)

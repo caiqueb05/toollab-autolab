@@ -12,6 +12,11 @@ import scripts.harness as harness
 def test_evaluate_skips_when_tier0_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(
         harness,
+        "install_tool",
+        lambda *a, **k: {"ok": True, "installed": False},
+    )
+    monkeypatch.setattr(
+        harness,
         "tier0",
         lambda *a, **k: {"ok": False, "method": "cli-help", "detail": "COD_AUTOLAB_RUN: missing"},
     )
@@ -31,7 +36,33 @@ def test_evaluate_skips_when_tier0_fails(tmp_path, monkeypatch):
     assert data["verdict"] == "skip_tier0"
 
 
+def test_evaluate_skips_when_install_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        harness,
+        "install_tool",
+        lambda *a, **k: {"ok": False, "detail": "COD_AUTOLAB_RUN: pip fail"},
+    )
+    monkeypatch.setattr(harness, "ensure_sandbox_git", lambda *a, **k: None)
+    result_path = tmp_path / "result.json"
+    out = evaluate.evaluate(
+        tool_slug="nope",
+        categoria="cli",
+        tasks=[{"prompt": "x", "criterio": "y"}],
+        sandbox=tmp_path / "sandbox",
+        cache_dir=tmp_path / "cache",
+        out_path=result_path,
+        stub_agent=True,
+        notify=False,
+    )
+    assert out["verdict"] == "skip_install"
+
+
 def test_evaluate_com_vs_sem_delta(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        harness,
+        "install_tool",
+        lambda *a, **k: {"ok": True, "installed": False},
+    )
     monkeypatch.setattr(
         harness,
         "tier0",
