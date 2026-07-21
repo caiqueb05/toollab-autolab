@@ -85,3 +85,67 @@ def test_run_task_stub_agent(tmp_path):
 def test_task_fulfilled_exit_zero():
     assert harness.task_fulfilled({"exit_code": 0, "transcript": "done"}, {"criterio": "x"}) is True
     assert harness.task_fulfilled({"exit_code": 1, "transcript": "fail"}, {"criterio": "x"}) is False
+
+
+def test_task_fulfilled_prefers_ok_flag_over_exit_code():
+    # cursor pode sair 0 mas dizer FAIL no transcript → run_task seta ok=False
+    assert harness.task_fulfilled({"ok": False, "exit_code": 0, "transcript": "FAIL"}, {"criterio": "x"}) is False
+    assert harness.task_fulfilled({"ok": True, "exit_code": 0, "transcript": "DONE"}, {"criterio": "x"}) is True
+
+
+def test_install_tool_cli_already_on_path():
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "ruff" or (len(cmd) > 1 and cmd[0].endswith("python")):
+            pass
+        if cmd[:1] == ["ruff"] or cmd[0] == "ruff":
+            return subprocess.CompletedProcess(cmd, 0, stdout="usage: ruff", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="usage", stderr="")
+
+    # tool already answers --help
+    def run_help(cmd, **kwargs):
+        if cmd == ["mytool", "--help"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="usage: mytool", stderr="")
+        raise AssertionError(f"unexpected {cmd}")
+
+    out = harness.install_tool("cli", "mytool", run=run_help)
+    assert out["ok"] is True
+    assert out.get("already") is True
+
+
+def test_install_tool_cli_pip_when_missing():
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd == ["missing-cli", "--help"]:
+            raise FileNotFoundError("missing-cli")
+        if cmd[:4] == [__import__("sys").executable, "-m", "pip", "install"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no")
+
+    out = harness.install_tool("cli", "missing-cli", run=run)
+    assert out["ok"] is True
+    assert out["installed"] is True
+    assert any(c[:4] == [__import__("sys").executable, "-m", "pip", "install"] for c in calls)
+
+
+def test_tier0_api_compat_pings(monkeypatch):
+    class Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=10):
+        return Resp()
+
+    monkeypatch.setattr(harness.urllib.request, "urlopen", fake_urlopen)
+    out = harness.tier0("api-compat", "x", repo_url="https://example.com/v1")
+    assert out["ok"] is True
+    assert out["method"] == "api-ping"
+
+
+def test_tier0_api_compat_empty_url():
+    out = harness.tier0("api-compat", "x", repo_url="")
+    assert out["ok"] is False

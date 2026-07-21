@@ -9,7 +9,10 @@ import json
 import logging
 import os
 import subprocess
+import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -19,14 +22,67 @@ CURSOR_MODEL = os.environ.get("CURSOR_MODEL", "auto")
 TURN_CAP = int(os.environ.get("AUTOLAB_TURN_CAP", "15"))  # advisory; enforced via timeout
 
 
-def tier0(
+def install_tool(
     categoria: str,
     tool_slug: str,
     repo_url: str = "",
     *,
     run=subprocess.run,
 ) -> dict:
-    """Filtro gratuito sem LLM. Retorna {ok, method, detail}."""
+    """Instala a ferramenta ANTES do Tier 0 (CLI via pip). MCP so registra depois."""
+    cat = (categoria or "outro").lower()
+    if cat in ("cli", "outro"):
+        # ja no PATH?
+        try:
+            probe = run([tool_slug, "--help"], capture_output=True, text=True, timeout=30)
+            if probe.returncode == 0 or "usage" in (probe.stdout or "").lower() or "usage" in (probe.stderr or "").lower():
+                return {"ok": True, "installed": False, "already": True, "detail": "ja no PATH"}
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        pkg = tool_slug
+        if repo_url.startswith(("http://", "https://", "git+")):
+            pkg = repo_url if repo_url.startswith("git+") else f"git+{repo_url}"
+        elif repo_url and "/" not in repo_url:
+            pkg = repo_url  # nome pip diferente do slug
+        try:
+            proc = run(
+                [sys.executable, "-m", "pip", "install", "-q", pkg],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"ok": False, "installed": False, "detail": f"COD_AUTOLAB_RUN: pip install: {exc}"}
+        if proc.returncode != 0:
+            return {
+                "ok": False,
+                "installed": False,
+                "detail": f"COD_AUTOLAB_RUN: pip install {pkg} exit {proc.returncode}: {(proc.stderr or proc.stdout)[:400]}",
+            }
+        return {"ok": True, "installed": True, "pkg": pkg, "detail": f"pip install {pkg}"}
+    if cat == "mcp":
+        return {"ok": True, "installed": False, "detail": "mcp: registro via .cursor/mcp.json"}
+    if cat == "api-compat":
+        return {"ok": True, "installed": False, "detail": "api-compat: sem install"}
+    if cat == "extensao":
+        return {"ok": True, "installed": False, "detail": "extensao: install-check only"}
+    if cat == "modelo":
+        return {"ok": True, "installed": False, "detail": "modelo: sem install"}
+    return {"ok": True, "installed": False, "detail": f"categoria {cat}: sem install"}
+
+
+def tier0(
+    categoria: str,
+    tool_slug: str,
+    repo_url: str = "",
+    *,
+    run=subprocess.run,
+    sandbox: Path | None = None,
+) -> dict:
+    """Filtro gratuito sem LLM. Retorna {ok, method, detail}.
+
+    Pre-condicao: install_tool() ja rodou; para MCP, register_tool() ja escreveu mcp.json.
+    """
     cat = (categoria or "outro").lower()
     if cat == "extensao":
         return {
@@ -37,11 +93,10 @@ def tier0(
     if cat == "mcp":
         cmd = [CURSOR, "mcp", "list-tools"]
         try:
-            proc = run(cmd, capture_output=True, text=True, timeout=60)
+            proc = run(cmd, capture_output=True, text=True, timeout=60, cwd=sandbox)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"ok": False, "method": "mcp-list-tools", "detail": f"COD_AUTOLAB_RUN: {exc}"}
         if proc.returncode != 0:
-            # ponytail: se mcp subcommand nao existir, tenta --help do cursor-agent
             return {
                 "ok": False,
                 "method": "mcp-list-tools",
@@ -52,6 +107,12 @@ def tier0(
         cmd = [tool_slug, "--help"]
         try:
             proc = run(cmd, capture_output=True, text=True, timeout=30)
+        except FileNotFoundError:
+            return {
+                "ok": False,
+                "method": "cli-help",
+                "detail": f"COD_AUTOLAB_RUN: {tool_slug} nao encontrado no PATH apos install",
+            }
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"ok": False, "method": "cli-help", "detail": f"COD_AUTOLAB_RUN: {exc}"}
         if proc.returncode != 0 and "usage" not in (proc.stdout or "").lower() and "usage" not in (proc.stderr or "").lower():
@@ -62,10 +123,19 @@ def tier0(
             }
         return {"ok": True, "method": "cli-help", "detail": (proc.stdout or proc.stderr or "")[:500]}
     if cat == "api-compat":
-        # ponytail: ping raso — so verifica que repo_url existe como string nao vazia
         if not repo_url:
             return {"ok": False, "method": "api-ping", "detail": "COD_AUTOLAB_RUN: repo_url vazio p/ api-compat"}
-        return {"ok": True, "method": "api-ping", "detail": f"repo_url ok: {repo_url[:120]}"}
+        try:
+            req = urllib.request.Request(repo_url, method="HEAD")
+            urllib.request.urlopen(req, timeout=10)
+            return {"ok": True, "method": "api-ping", "detail": f"HEAD ok: {repo_url[:120]}"}
+        except (urllib.error.URLError, TimeoutError, ValueError):
+            try:
+                req = urllib.request.Request(repo_url, method="GET")
+                urllib.request.urlopen(req, timeout=10)
+                return {"ok": True, "method": "api-ping", "detail": f"GET ok: {repo_url[:120]}"}
+            except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+                return {"ok": False, "method": "api-ping", "detail": f"COD_AUTOLAB_RUN: ping falhou: {exc}"}
     if cat == "modelo":
         return {"ok": True, "method": "modelo-note", "detail": "modelo: Tier 0 passa; Tier 1 exercita no sandbox."}
     return {"ok": True, "method": "passthrough", "detail": f"categoria {cat}: sem filtro Tier 0"}
@@ -77,13 +147,17 @@ def register_tool(categoria: str, tool_slug: str, repo_url: str, sandbox: Path) 
     if cat == "mcp":
         cursor_dir = sandbox / ".cursor"
         cursor_dir.mkdir(parents=True, exist_ok=True)
-        # URL do server: repo_url se parecer comando/url; senao npx packager pelo slug
         server = {
             "command": "npx",
             "args": ["-y", tool_slug],
         }
-        if repo_url.startswith("http") or "/" in repo_url:
-            server = {"url": repo_url} if repo_url.startswith("http") else {"command": repo_url, "args": []}
+        if repo_url.startswith("http"):
+            server = {"url": repo_url}
+        elif repo_url.startswith("npx ") or (repo_url and " " in repo_url):
+            parts = repo_url.split()
+            server = {"command": parts[0], "args": parts[1:]}
+        elif repo_url and not repo_url.startswith("http") and "/" not in repo_url:
+            server = {"command": "npx", "args": ["-y", repo_url]}
         cfg = {"mcpServers": {tool_slug: server}}
         (cursor_dir / "mcp.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
         return {"registered": True, "kind": "mcp", "path": str(cursor_dir / "mcp.json")}
@@ -114,10 +188,10 @@ def git_clean(sandbox: Path, *, run=subprocess.run) -> None:
 
 
 def task_fulfilled(run_result: dict, task: dict) -> bool:
-    # ponytail: criterio e advisory; exit 0 = cumprida ate termos checks estruturados
-    if run_result.get("exit_code", 1) != 0:
-        return False
-    return True
+    # Preferir o flag `ok` do run_task (considera FAIL no transcript mesmo com exit 0)
+    if "ok" in run_result:
+        return bool(run_result["ok"])
+    return run_result.get("exit_code", 1) == 0
 
 
 def run_task(
@@ -134,7 +208,6 @@ def run_task(
     t0 = time.monotonic()
     if stub:
         ok = True if stub_ok is None else stub_ok
-        # SEM stub default: falha; COM stub default: ok — so se stub_ok omitido e with_tool
         if stub_ok is None:
             ok = with_tool
         return {
@@ -163,10 +236,12 @@ def run_task(
             "duration_s": round(time.monotonic() - t0, 3),
         }
     transcript = (proc.stdout or "") + (proc.stderr or "")
-    ok = proc.returncode == 0 and "FAIL" not in transcript.splitlines()[-3:]
+    last_lines = transcript.splitlines()[-5:] if transcript else []
+    said_fail = any("FAIL" in ln for ln in last_lines)
+    ok = proc.returncode == 0 and not said_fail
     return {
         "ok": ok,
-        "exit_code": proc.returncode,
+        "exit_code": proc.returncode if not said_fail else (proc.returncode or 1),
         "transcript": transcript[-8000:],
         "duration_s": round(time.monotonic() - t0, 3),
     }
