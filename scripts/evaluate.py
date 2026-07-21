@@ -58,6 +58,7 @@ def evaluate(
 
     cat = (categoria or "").lower()
     # MCP: registrar ANTES do Tier 0 (list-tools precisa do mcp.json); limpar antes do SEM
+    # cli/outro com vendor: copia tool/ no sandbox so no COM (register_tool)
     if cat == "mcp":
         harness.register_tool(categoria, tool_slug, repo_url, sandbox)
 
