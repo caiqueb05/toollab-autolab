@@ -168,6 +168,39 @@ def test_tier0_outro_passes_without_cli_help():
     assert out["method"] == "outro-installed"
 
 
+def test_tier0_outro_rejects_empty_vendor(tmp_path):
+    old = harness.VENDOR_ROOT
+    harness.VENDOR_ROOT = tmp_path / "vendor"
+    try:
+        empty = harness.VENDOR_ROOT / "empty-tool"
+        empty.mkdir(parents=True)
+        out = harness.tier0("outro", "empty-tool")
+        assert out["ok"] is False
+        assert "vazio" in out["detail"]
+    finally:
+        harness.VENDOR_ROOT = old
+
+
+def test_run_task_prompt_includes_vendor_path(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="DONE\n", stderr="")
+
+    harness.run_task(
+        "use the tool",
+        tmp_path,
+        with_tool=True,
+        tool_registration={"registered": True, "kind": "vendor", "path": str(tmp_path / "tool")},
+        run=fake_run,
+    )
+    assert calls
+    prompt = calls[0][-1]
+    assert "sandbox" in prompt.lower() or "tool" in prompt
+    assert "USE-A" in prompt or "usar" in prompt.lower() or str(tmp_path / "tool") in prompt
+
+
 def test_register_vendor_copies_into_sandbox(tmp_path):
     vend = tmp_path / "vendor" / "tool-x"
     vend.mkdir(parents=True)

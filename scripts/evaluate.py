@@ -46,6 +46,18 @@ def evaluate(
 
     harness.ensure_sandbox_git(sandbox)
 
+    if not tasks:
+        result["verdict"] = "skip_tasks"
+        result["tier0"] = {
+            "ok": False,
+            "method": "tasks",
+            "detail": "COD_AUTOLAB_RUN: lista de tasks vazia",
+        }
+        _write(out_path, result)
+        if notify:
+            _telegram(_format_report(result))
+        return result
+
     install = harness.install_tool(categoria, tool_slug, repo_url)
     result["install"] = install
     if not install.get("ok", True):
@@ -95,11 +107,12 @@ def evaluate(
             harness.save_baseline(cache_dir, key, sem)
             harness.git_clean(sandbox)
 
-        harness.register_tool(categoria, tool_slug, repo_url, sandbox)
+        reg = harness.register_tool(categoria, tool_slug, repo_url, sandbox)
         com_raw = harness.run_task(
             task.get("prompt", ""),
             sandbox,
             with_tool=True,
+            tool_registration=reg,
             stub=stub_agent,
         )
         com = {
