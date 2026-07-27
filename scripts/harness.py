@@ -177,8 +177,18 @@ def tier0(
         # install ja validou (pip ou clone); skills/plugins nao expoe {slug} --help
         vend = vendor_path(tool_slug)
         if vend.is_dir():
-            return {"ok": True, "method": "vendor-dir", "detail": f"vendor ok: {vend}"}
-        return {"ok": True, "method": "outro-installed", "detail": "install ok; outro nao exige CLI --help"}
+            if any(vend.iterdir()):
+                return {"ok": True, "method": "vendor-dir", "detail": f"vendor ok: {vend}"}
+            return {
+                "ok": False,
+                "method": "vendor-dir",
+                "detail": f"COD_AUTOLAB_RUN: vendor vazio em {vend}",
+            }
+        return {
+            "ok": True,
+            "method": "outro-installed",
+            "detail": "install ok; usar via PATH/import (sem vendor clone)",
+        }
     if cat == "cli":
         cmd = [tool_slug, "--help"]
         try:
@@ -193,10 +203,15 @@ def tier0(
         # binario npm local apos clone
         vend = vendor_path(tool_slug)
         bin_dir = vend / "node_modules" / ".bin"
-        if bin_dir.is_dir():
+        if bin_dir.is_dir() and any(bin_dir.iterdir()):
             return {"ok": True, "method": "npm-bin", "detail": f"vendor npm bin: {bin_dir}"}
-        if vend.is_dir():
-            return {"ok": True, "method": "vendor-dir", "detail": f"vendor ok (sem --help): {vend}"}
+        # Clone sem CLI no PATH: so passa se houver codigo no vendor (agente usa sandbox/tool)
+        if vend.is_dir() and any(vend.iterdir()):
+            return {
+                "ok": True,
+                "method": "vendor-dir",
+                "detail": f"vendor ok (usar sandbox/tool): {vend}",
+            }
         return {
             "ok": False,
             "method": "cli-help",
@@ -286,6 +301,7 @@ def run_task(
     sandbox: Path,
     *,
     with_tool: bool,
+    tool_registration: dict | None = None,
     stub: bool = False,
     stub_ok: bool | None = None,
     timeout: int = 600,
@@ -306,10 +322,32 @@ def run_task(
         }
 
     mode = "COM a ferramenta registrada" if with_tool else "SEM a ferramenta (baseline)"
+    tool_hint = ""
+    if with_tool and tool_registration:
+        kind = tool_registration.get("kind", "")
+        path = tool_registration.get("path") or tool_registration.get("path_hint") or ""
+        if kind == "vendor" and path:
+            tool_hint = (
+                f" A ferramenta esta em `{path}` (copia do vendor). "
+                "Leia o README/docs ali e USE-A de fato para cumprir a tarefa "
+                "(CLI local, script, skill ou lib). Nao responda DONE sem evidenciar o uso."
+            )
+        elif kind == "cli" and path:
+            tool_hint = (
+                f" A CLI `{path}` deve estar no PATH. Invoque-a explicitamente "
+                "para cumprir a tarefa; nao invente sucesso."
+            )
+        elif kind == "mcp":
+            tool_hint = (
+                " Ha um servidor MCP em `.cursor/mcp.json`. Use as tools MCP "
+                "disponiveis; nao responda DONE sem chama-las se a tarefa exigir."
+            )
+        elif path:
+            tool_hint = f" Ferramenta registrada ({kind}): {path}."
     full_prompt = (
-        f"Voce esta no sandbox em {sandbox}. Modo: {mode}. "
+        f"Voce esta no sandbox em {sandbox}. Modo: {mode}.{tool_hint} "
         f"Turn cap ~{TURN_CAP}. Execute APENAS isto e pare:\n{prompt}\n"
-        "Ao concluir, responda com DONE. Se falhar, responda com FAIL e o motivo."
+        "Ao concluir, responda com DONE e cite o que fez. Se falhar, responda com FAIL e o motivo."
     )
     cmd = [CURSOR, "-p", "--force", "--model", CURSOR_MODEL, full_prompt]
     try:

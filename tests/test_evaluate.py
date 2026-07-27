@@ -57,6 +57,22 @@ def test_evaluate_skips_when_install_fails(tmp_path, monkeypatch):
     assert out["verdict"] == "skip_install"
 
 
+def test_evaluate_skips_when_tasks_empty(tmp_path, monkeypatch):
+    monkeypatch.setattr(harness, "ensure_sandbox_git", lambda *a, **k: None)
+    result_path = tmp_path / "result.json"
+    out = evaluate.evaluate(
+        tool_slug="x",
+        categoria="cli",
+        tasks=[],
+        sandbox=tmp_path / "sandbox",
+        cache_dir=tmp_path / "cache",
+        out_path=result_path,
+        stub_agent=True,
+        notify=False,
+    )
+    assert out["verdict"] == "skip_tasks"
+
+
 def test_evaluate_com_vs_sem_delta(tmp_path, monkeypatch):
     monkeypatch.setattr(
         harness,
@@ -68,7 +84,7 @@ def test_evaluate_com_vs_sem_delta(tmp_path, monkeypatch):
         "tier0",
         lambda *a, **k: {"ok": True, "method": "cli-help", "detail": "ok"},
     )
-    monkeypatch.setattr(harness, "register_tool", lambda *a, **k: {"registered": True})
+    monkeypatch.setattr(harness, "register_tool", lambda *a, **k: {"registered": True, "kind": "cli", "path_hint": "x"})
     monkeypatch.setattr(harness, "git_clean", lambda *a, **k: None)
     monkeypatch.setattr(harness, "ensure_sandbox_git", lambda *a, **k: None)
 
